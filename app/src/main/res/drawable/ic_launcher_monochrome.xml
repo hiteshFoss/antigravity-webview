@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Simplified monochrome Antigravity arch for Android 13+ themed icons -->
+    <path
+        android:fillColor="#000000"
+        android:pathData="M54,28 C61,28 69,48 78,72 C79.5,75.5 76,78.5 72.5,76 C65,70.5 60.5,60.5 54,60.5 C47.5,60.5 43,70.5 35.5,76 C32,78.5 28.5,75.5 30,72 C39,48 47,28 54,28 Z" />
+</vector>
