@@ -1,0 +1,242 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+IMAGE_NAME="${IMAGE_NAME:-android-compose-dev}"
+CACHE_VOLUME="${CACHE_VOLUME:-android-gradle-cache}"
+PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Optional gitignored local overrides for remote device testing
+if [[ -f "${PROJECT_DIR}/.env.local" ]]; then
+    # shellcheck disable=SC1091
+    source "${PROJECT_DIR}/.env.local"
+fi
+
+REMOTE_HOST="${REMOTE_HOST:-}"
+REMOTE_SERIAL="${REMOTE_SERIAL:-}"
+REMOTE_CONTAINER="${REMOTE_CONTAINER:-}"
+REMOTE_STATUS_CMD="${REMOTE_STATUS_CMD:-}"
+REMOTE_KEY="${REMOTE_KEY:-}"
+REMOTE_SSH_OPTS=(-o ConnectTimeout=5)
+if [[ -n "${REMOTE_KEY}" ]]; then
+    REMOTE_SSH_OPTS+=(-i "${REMOTE_KEY}" -o IdentitiesOnly=yes)
+fi
+
+APP_ID="${APP_ID:-com.example.composeapp}"
+MAIN_ACTIVITY="${MAIN_ACTIVITY:-.MainActivity}"
+APK_PATH="${APK_PATH:-${PROJECT_DIR}/app/build/outputs/apk/debug/app-debug.apk}"
+RELEASE_APK_PATH="${RELEASE_APK_PATH:-${PROJECT_DIR}/app/build/outputs/apk/release/app-release-unsigned.apk}"
+ARTIFACTS_DIR="${ARTIFACTS_DIR:-${PROJECT_DIR}/local-artifacts}"
+EXPORTED_APK="${ARTIFACTS_DIR}/antigravity-sandbox-debug.apk"
+EXPORTED_RELEASE_APK="${ARTIFACTS_DIR}/antigravity-sandbox-release-unsigned.apk"
+
+ensure_volume() {
+    if ! podman volume exists "${CACHE_VOLUME}" >/dev/null 2>&1; then
+        podman volume create "${CACHE_VOLUME}" >/dev/null
+    fi
+}
+
+run_container() {
+    ensure_volume
+
+    local -a podman_args=(
+        run --rm
+        --userns=keep-id
+        --network=host
+        -e HOME=/gradle-cache
+        -e ANDROID_USER_HOME=/gradle-cache/.android
+        -v "${PROJECT_DIR}:/workspace"
+        -v "${CACHE_VOLUME}:/gradle-cache"
+        -w /workspace
+    )
+
+    if [[ -t 0 && -t 1 ]]; then
+        podman_args+=(-it)
+    fi
+
+    if [[ -d /dev/bus/usb ]]; then
+        podman_args+=(--device /dev/bus/usb)
+    fi
+
+    podman "${podman_args[@]}" "${IMAGE_NAME}" "$@"
+}
+
+gradle_cmd() {
+    if [[ -x "${PROJECT_DIR}/gradlew" ]]; then
+        run_container ./gradlew --project-cache-dir=/gradle-cache/project-cache "$@"
+    else
+        run_container gradle --project-cache-dir=/gradle-cache/project-cache "$@"
+    fi
+    rm -rf "${PROJECT_DIR}/.android" "${PROJECT_DIR}/.kotlin"
+}
+
+require_remote_config() {
+    if [[ -z "${REMOTE_HOST}" || -z "${REMOTE_SERIAL}" || -z "${REMOTE_CONTAINER}" ]]; then
+        echo "Error: set REMOTE_HOST, REMOTE_SERIAL, and REMOTE_CONTAINER (via env or .env.local)." >&2
+        exit 1
+    fi
+}
+
+remote_ssh() {
+    require_remote_config
+    ssh "${REMOTE_SSH_OPTS[@]}" "${REMOTE_HOST}" "$@"
+}
+
+remote_adb() {
+    require_remote_config
+    local -a cmd=(docker exec "${REMOTE_CONTAINER}" adb -s "${REMOTE_SERIAL}" "$@")
+    local quoted=""
+    printf -v quoted '%q ' "${cmd[@]}"
+    remote_ssh "${quoted}"
+}
+
+remote_install() {
+    require_remote_config
+    if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
+        gradle_cmd assembleDebug
+    elif [[ ! -f "${APK_PATH}" ]]; then
+        echo "Error: APK not found at ${APK_PATH}" >&2
+        exit 1
+    fi
+
+    # Stream APK directly into the connector container and always delete temp file even on failure.
+    local remote_tmp="/tmp/composeapp-debug-$$.apk"
+    local q_container q_serial q_tmp
+    printf -v q_container '%q' "${REMOTE_CONTAINER}"
+    printf -v q_serial '%q' "${REMOTE_SERIAL}"
+    printf -v q_tmp '%q' "${remote_tmp}"
+
+    echo "Streaming APK directly into ${REMOTE_CONTAINER} and installing on ${REMOTE_SERIAL}..."
+    remote_ssh "docker exec -i ${q_container} sh -c 'cat > ${q_tmp}; adb -s ${q_serial} install -r ${q_tmp}; st=\$?; rm -f ${q_tmp}; exit \$st'" < "${APK_PATH}"
+
+    echo "Launching ${APP_ID}/${MAIN_ACTIVITY}..."
+    remote_adb shell am start -n "${APP_ID}/${MAIN_ACTIVITY}"
+}
+
+remote_screenshot() {
+    require_remote_config
+    local out="${1:-${ARTIFACTS_DIR}/screenshot.png}"
+    mkdir -p "$(dirname "${out}")"
+    echo "Capturing screenshot from ${REMOTE_SERIAL} to ${out}..."
+    remote_adb exec-out screencap -p > "${out}"
+    echo "Saved: ${out}"
+}
+
+usage() {
+    cat <<'EOF'
+Usage: ./dev <command> [args...]
+
+Local container commands:
+  build-image               Build the lightweight Podman image
+  shell                     Open an interactive bash shell inside the container
+  run <cmd...>              Run an arbitrary command inside the container
+  apk                       Build the debug APK and copy it to ./local-artifacts/
+  release-apk               Build the R8-minified release APK and copy it to ./local-artifacts/
+  test                      Run unit tests (testDebugUnitTest)
+  lint                      Run Android Lint checks (lintDebug)
+  install                   Build, install, and launch APK on a locally connected device
+  wrapper                   Generate ./gradlew wrapper files inside the project
+  adb <args...>             Run adb inside the container (e.g., ./dev adb devices)
+  logcat [args...]          Stream device logs via adb logcat
+  clean                     Remove project build outputs (keeps Gradle cache volume)
+  clean-cache               Remove the Gradle cache Podman volume (WARNING: resets debug keystore)
+
+Remote device commands (configure REMOTE_HOST, REMOTE_SERIAL, REMOTE_CONTAINER in .env.local or env):
+  remote-status             Check remote adb device status (plus optional REMOTE_STATUS_CMD)
+  remote-install            Build, stream, install, and launch debug APK on the remote device
+  remote-adb <args...>      Run adb -s <serial> inside the remote connector container
+  remote-logcat [args...]   Stream remote device logs via adb logcat
+  remote-screenshot [file]  Capture a PNG screenshot (default: ./local-artifacts/screenshot.png)
+EOF
+}
+
+cmd="${1:-help}"
+shift || true
+
+case "${cmd}" in
+    build-image)
+        podman build -t "${IMAGE_NAME}" -f "${PROJECT_DIR}/Containerfile" "${PROJECT_DIR}"
+        ;;
+    shell)
+        run_container /bin/bash
+        ;;
+    run)
+        if [[ $# -eq 0 ]]; then
+            echo "Error: specify a command to run." >&2
+            exit 1
+        fi
+        run_container "$@"
+        ;;
+    apk)
+        gradle_cmd assembleDebug "$@"
+        mkdir -p "${ARTIFACTS_DIR}"
+        cp "${APK_PATH}" "${EXPORTED_APK}"
+        echo "Exported APK: ${EXPORTED_APK}"
+        ;;
+    release-apk)
+        gradle_cmd assembleRelease "$@"
+        mkdir -p "${ARTIFACTS_DIR}"
+        if [[ -f "${PROJECT_DIR}/app/build/outputs/apk/release/app-release.apk" ]]; then
+            cp "${PROJECT_DIR}/app/build/outputs/apk/release/app-release.apk" "${ARTIFACTS_DIR}/antigravity-sandbox-release.apk"
+            echo "Exported APK: ${ARTIFACTS_DIR}/antigravity-sandbox-release.apk"
+        else
+            cp "${RELEASE_APK_PATH}" "${EXPORTED_RELEASE_APK}"
+            echo "Exported unsigned release APK: ${EXPORTED_RELEASE_APK}"
+        fi
+        ;;
+    test)
+        gradle_cmd testDebugUnitTest "$@"
+        ;;
+    lint)
+        gradle_cmd lintDebug "$@"
+        ;;
+    install)
+        gradle_cmd installDebug "$@"
+        run_container adb shell am start -n "${APP_ID}/${MAIN_ACTIVITY}" || true
+        ;;
+    wrapper)
+        gradle_cmd wrapper "$@"
+        ;;
+    adb)
+        run_container adb "$@"
+        ;;
+    logcat)
+        run_container adb logcat "$@"
+        ;;
+    clean)
+        gradle_cmd clean "$@"
+        ;;
+    clean-cache)
+        podman volume rm -f "${CACHE_VOLUME}"
+        ;;
+    remote-status)
+        require_remote_config
+        if [[ -n "${REMOTE_STATUS_CMD}" ]]; then
+            remote_ssh "${REMOTE_STATUS_CMD}"
+        fi
+        remote_adb devices -l
+        ;;
+    remote-install)
+        remote_install
+        ;;
+    remote-adb)
+        if [[ $# -eq 0 ]]; then
+            echo "Error: specify adb arguments." >&2
+            exit 1
+        fi
+        remote_adb "$@"
+        ;;
+    remote-logcat)
+        remote_adb logcat "$@"
+        ;;
+    remote-screenshot)
+        remote_screenshot "$@"
+        ;;
+    help|-h|--help)
+        usage
+        ;;
+    *)
+        echo "Unknown command: ${cmd}" >&2
+        usage
+        exit 1
+        ;;
+esac
